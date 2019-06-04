@@ -41,10 +41,13 @@ func NewKubeRouterDefault(config *options.KubeRouterConfig) (*KubeRouter, error)
 	var err error
 	PrintVersion(true)
 	// Use out of cluster config if the URL or kubeconfig have been specified. Otherwise use incluster config.
-	if len(config.Master) != 0 || len(config.Kubeconfig) != 0 {
+	if len(config.Kubeconfig) != 0 {
 		clientconfig, err = clientcmd.BuildConfigFromFlags(config.Master, config.Kubeconfig)
 		if err != nil {
 			return nil, errors.New("Failed to build configuration from CLI: " + err.Error())
+		}
+		if len(config.Master) != 0 {
+			clientconfig.Host = config.Master
 		}
 	} else {
 		clientconfig, err = rest.InClusterConfig()

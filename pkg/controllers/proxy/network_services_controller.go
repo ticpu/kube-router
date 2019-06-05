@@ -319,7 +319,7 @@ func (nsc *NetworkServicesController) Run(healthChan chan<- *healthcheck.Control
 	}
 
 	// https://github.com/kubernetes/kubernetes/pull/70530/files
-	sysctlErr = utils.SetSysctl("net/ipv4/conf/all/arp_ignore", 1)
+	sysctlErr = utils.SetSysctl("net/ipv4/conf/all/arp_ignore", 0)
 	if sysctlErr != nil {
 		return errors.New(sysctlErr.Error())
 	}

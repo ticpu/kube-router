@@ -27,9 +27,9 @@ const (
 			type filter hook prerouting priority -120; policy accept
 			{{template "accept" .}}
 
-			{{range .EgressPods}}
+			{{range .EgressPods}}{{if isIPv4 .IP}}
 				ip saddr {{.IP}} jump {{.Namespace}}-{{.Name}}-egress-fw
-			{{end}}
+			{{end}}{{end}}
 			{{if defaultDeny}}ip saddr { {{podCIDR}} } {{template "drop"}}{{end}}
 		}
 
@@ -38,9 +38,9 @@ const (
 			{{template "accept" .}}
 			meta mark 32760 {{template "reject"}}
 
-			{{range .IngressPods}}
+			{{range .IngressPods}}{{if isIPv4 .IP}}
 				ip daddr {{.IP}} jump {{.Namespace}}-{{.Name}}-ingress-fw
-			{{end}}
+			{{end}}{{end}}
 			{{if defaultDeny}}ip daddr { {{podCIDR}} } {{template "drop"}}{{end}}
 		}
 
@@ -49,9 +49,9 @@ const (
 			{{template "accept" .}}
 			meta mark 32760 reject
 
-			{{range .IngressPods}}
+			{{range .IngressPods}}{{if isIPv4 .IP}}
 				ip daddr {{.IP}} jump {{.Namespace}}-{{.Name}}-ingress-fw
-			{{end}}
+			{{end}}{{end}}
 			{{if defaultDeny}}ip daddr { {{podCIDR}} } {{template "drop"}}{{end}}
 		}
 
@@ -90,12 +90,14 @@ const (
 		chain {{.Namespace}}-{{.Name}}-netpol-ingress {
 		{{range .IngressRules}}
 			{{with $r := .}}
+			{{if ingressSelectable $r}}
 			{{if .MatchAllPorts}}
-				ip daddr { {{ range $p.TargetPods }}{{ .IP }},{{end}} }{{if not $r.MatchAllSource}}{{genIPSetFromIngressRule $r}}{{end}} accept
+				ip daddr { {{ range $p.TargetPods }}{{if isIPv4 .IP}}{{ .IP }},{{end}}{{end}} }{{if not $r.MatchAllSource}}{{genIPSetFromIngressRule $r}}{{end}} accept
 			{{else}}
 				{{range .Ports}}
-					ip daddr { {{ range $p.TargetPods }}{{ .IP }},{{end}} }{{if not $r.MatchAllSource}}{{genIPSetFromIngressRule $r}}{{end}} {{template "port" .}} accept
+					ip daddr { {{ range $p.TargetPods }}{{if isIPv4 .IP}}{{ .IP }},{{end}}{{end}} }{{if not $r.MatchAllSource}}{{genIPSetFromIngressRule $r}}{{end}} {{template "port" .}} accept
 				{{end}}
+			{{end}}
 			{{end}}
 			{{end}}
 		{{end}}
@@ -103,12 +105,14 @@ const (
 		chain {{.Namespace}}-{{.Name}}-netpol-egress {
 		{{range .EgressRules}}
 			{{with $r := .}}
+			{{if egressSelectable $r}}
 			{{if .MatchAllPorts}}
-				ip saddr { {{ range $p.TargetPods }}{{ .IP }},{{end}} }{{if not $r.MatchAllDestinations}}{{genIPSetFromEgressRule $r}}{{end}} accept
+				ip saddr { {{ range $p.TargetPods }}{{if isIPv4 .IP}}{{ .IP }},{{end}}{{end}} }{{if not $r.MatchAllDestinations}}{{genIPSetFromEgressRule $r}}{{end}} accept
 			{{else}}
 				{{range .Ports}}
-					ip saddr { {{ range $p.TargetPods }}{{ .IP }},{{end}} }{{if not $r.MatchAllDestinations}}{{genIPSetFromEgressRule $r}}{{end}} {{template "port" .}} accept
+					ip saddr { {{ range $p.TargetPods }}{{if isIPv4 .IP}}{{ .IP }},{{end}}{{end}} }{{if not $r.MatchAllDestinations}}{{genIPSetFromEgressRule $r}}{{end}} {{template "port" .}} accept
 				{{end}}
+			{{end}}
 			{{end}}
 			{{end}}
 		{{end}}
@@ -148,6 +152,9 @@ func NewNFTablesHandler(podCIDR string, defaultDeny bool) (*NFTables, error) {
 		"toLower":                 strings.ToLower,
 		"genIPSetFromIngressRule": genIPSetFromIngressRule,
 		"genIPSetFromEgressRule":  genIPSetFromEgressRule,
+		"ingressSelectable":       ingressSelectable,
+		"egressSelectable":        egressSelectable,
+		"isIPv4":                  isIPv4,
 		"defaultDeny": func() bool {
 			return defaultDeny
 		},
@@ -261,6 +268,32 @@ func getLocalAddrs() (*[]string, *[]string, error) {
 	return &ip4, &ip6, nil
 }
 
+// isIPv4 reports whether s, a bare IP or a CIDR, is IPv4.
+func isIPv4(s string) bool {
+	if ip, _, err := net.ParseCIDR(s); err == nil {
+		return ip.To4() != nil
+	}
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.To4() != nil
+	}
+	return false
+}
+
+// filterIPv4 keeps only IPv4 entries and warns on each drop. The nftables
+// table is the IPv4 family ("table ip"), so a non-IPv4 or unparseable address
+// cannot be expressed and would make "nft -f" reject the entire ruleset.
+func filterIPv4(items []string, context string) []string {
+	out := make([]string, 0, len(items))
+	for _, it := range items {
+		if isIPv4(it) {
+			out = append(out, it)
+		} else {
+			glog.Warningf("Dropping non-IPv4 address %q from %s; nftables table is IPv4-only", it, context)
+		}
+	}
+	return out
+}
+
 func genIPSetFromIngressRule(rule IngressRule) string {
 	var (
 		positive []string
@@ -275,6 +308,8 @@ func genIPSetFromIngressRule(rule IngressRule) string {
 		negative = append(negative, b.Except...)
 	}
 
+	positive = filterIPv4(positive, "network policy ingress source")
+	negative = filterIPv4(negative, "network policy ingress source except")
 	return genIpSet(positive, negative, "saddr")
 }
 
@@ -292,7 +327,50 @@ func genIPSetFromEgressRule(rule EgressRule) string {
 		negative = append(negative, b.Except...)
 	}
 
+	positive = filterIPv4(positive, "network policy egress destination")
+	negative = filterIPv4(negative, "network policy egress destination except")
 	return genIpSet(positive, negative, "daddr")
+}
+
+// ingressSelectable reports whether an ingress rule still restricts sources
+// after IPv4 filtering. A rule that selected specific sources but has no IPv4
+// peer left must be dropped, not emitted without a source match: an empty
+// genIPSetFromIngressRule would widen it to allow-all. MatchAllSource rules
+// legitimately match every source. Silent (no warning) — genIPSetFromIngressRule
+// emits the drop warnings when the rule is rendered.
+func ingressSelectable(rule IngressRule) bool {
+	if rule.MatchAllSource {
+		return true
+	}
+	for _, p := range rule.SrcPods {
+		if isIPv4(p.IP) {
+			return true
+		}
+	}
+	for _, b := range rule.SrcIPBlocks {
+		if isIPv4(b.CIDR) {
+			return true
+		}
+	}
+	return false
+}
+
+// egressSelectable mirrors ingressSelectable for egress destinations.
+func egressSelectable(rule EgressRule) bool {
+	if rule.MatchAllDestinations {
+		return true
+	}
+	for _, p := range rule.DstPods {
+		if isIPv4(p.IP) {
+			return true
+		}
+	}
+	for _, b := range rule.DstIPBlocks {
+		if isIPv4(b.CIDR) {
+			return true
+		}
+	}
+	return false
 }
 
 func genIpSet(positive []string, negative []string, matches string) string {

@@ -68,3 +68,78 @@ func TestNFTablesSimpleIngress(t *testing.T) {
 		t.Fail()
 	}
 }
+
+func generate(t *testing.T, policies ...NetworkPolicyInfo) string {
+	nft, err := NewNFTablesHandler("192.168.7.0/23", false)
+	if err != nil {
+		t.Fatal(err.Error())
+	}
+	var buffer bytes.Buffer
+	writer := bufio.NewWriter(&buffer)
+	if err := nft.Generate(writer, &NFTablesInfo{
+		TableName:   "kube-router-test",
+		EgressPods:  map[string]PodInfo{},
+		IngressPods: map[string]PodInfo{},
+		LocalIp4:    []string{},
+		LocalIp6:    []string{},
+		Policies:    policies,
+	}); err != nil {
+		t.Fatal(err.Error())
+	}
+	writer.Flush()
+	output := buffer.String()
+	t.Log(output)
+	return output
+}
+
+// A mixed-family ipBlock keeps the IPv4 peer and drops the IPv6 one; the
+// IPv4-only table never receives the IPv6 literal that would fail "nft -f".
+func TestNFTablesDropsIPv6FromMixedIPBlock(t *testing.T) {
+	pod := NewPodInfo("test-pod", "ns", "192.168.2.1")
+	rule := NewIngressRule([]PodInfo{}, IpBlocks("192.168.4.0/24", "2001:db8::/32"), Ports(NewTCPPort(80)))
+	np := NewNetworkPolicyInfo("p", "ns", "ingress", &[]IngressRule{rule}, &[]EgressRule{}, *pod)
+
+	output := generate(t, *np)
+
+	if strings.Contains(output, "2001:db8") {
+		t.Error("IPv6 CIDR leaked into IPv4 table")
+	}
+	if !strings.Contains(output, "ip saddr { 192.168.4.0/24 } tcp dport 80 accept") {
+		t.Error("surviving IPv4 source was not rendered")
+	}
+}
+
+// A rule whose only peer is IPv6 must be dropped entirely, never emitted
+// without a source match (which would silently widen it to allow-all).
+func TestNFTablesIPv6OnlyRuleFailsClosed(t *testing.T) {
+	pod := NewPodInfo("test-pod", "ns", "192.168.2.1")
+	rule := NewEgressRule([]PodInfo{}, IpBlocks("2001:db8::/32"), Ports(NewTCPPort(443)))
+	np := NewNetworkPolicyInfo("p", "ns", "egress", &[]IngressRule{}, &[]EgressRule{rule}, *pod)
+
+	output := generate(t, *np)
+
+	if strings.Contains(output, "2001:db8") {
+		t.Error("IPv6 CIDR leaked into IPv4 table")
+	}
+	if strings.Contains(output, "dport 443") {
+		t.Error("IPv6-only rule was emitted (and widened to allow-all) instead of dropped")
+	}
+}
+
+// An IPv6 entry in ipBlock.except is dropped while the IPv4 except is kept.
+func TestNFTablesDropsIPv6Except(t *testing.T) {
+	pod := NewPodInfo("test-pod", "ns", "192.168.2.1")
+	blocks := IpBlocks("192.168.8.0/24")
+	blocks[0].Except = []string{"192.168.8.15/32", "2001:db8::1/128"}
+	rule := NewEgressRule([]PodInfo{}, blocks, Ports(NewTCPPort(443)))
+	np := NewNetworkPolicyInfo("p", "ns", "egress", &[]IngressRule{}, &[]EgressRule{rule}, *pod)
+
+	output := generate(t, *np)
+
+	if strings.Contains(output, "2001:db8") {
+		t.Error("IPv6 except leaked into IPv4 table")
+	}
+	if !strings.Contains(output, "ip daddr != { 192.168.8.15/32 }") {
+		t.Error("surviving IPv4 except was not rendered")
+	}
+}

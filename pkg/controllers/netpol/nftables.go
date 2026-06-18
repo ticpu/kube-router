@@ -2,6 +2,8 @@ package netpol
 
 import (
 	"bufio"
+	"bytes"
+	"fmt"
 	"github.com/golang/glog"
 	"github.com/pkg/errors"
 	"net"
@@ -208,8 +210,13 @@ func (nft *NFTables) Generate(writer *bufio.Writer, info *NFTablesInfo) error {
 
 func (nft *NFTables) execNftablesCmd(args ...string) error {
 	cmd := exec.Command("nft", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
 	glog.V(2).Infof("Execute nftables command: %s", strings.Join(args, " "))
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("nft %s failed: %v: %s", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
 }
 
 func (nft *NFTables) Cleanup() {
